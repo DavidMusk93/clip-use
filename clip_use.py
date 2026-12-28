@@ -516,7 +516,7 @@ def cmd_scroll_to(args) -> int:
         hit = next((b for b in right if anchor in norm(b["text"])), None)
         if hit:
             neighbours = [b["text"] for b in right if abs(b["y"] - hit["y"]) <= 40 and b["a"] != hit["a"]]
-            print(f"found step={step} @{hit['a']} y={hit['y']} "{hit['text'][:48]}"")
+            print(f'found step={step} @{hit["a"]} y={hit["y"]} "' + hit["text"][:48] + '"')
             for text in neighbours[:3]:
                 print("  near: " + text[:48])
             return 0
