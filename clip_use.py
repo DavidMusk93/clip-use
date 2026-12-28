@@ -439,10 +439,10 @@ def cmd_scroll(args) -> int:
     state = load_state(args.session)
     x, y = None, None
     if args.point:
-        parts = [float(v) for v in args.point.split(",")]
+        parts = list(args.point) if isinstance(args.point, tuple) else [float(v) for v in args.point.split(",")]
         if len(parts) != 2:
             raise RuntimeError("--point must be x,y")
-        x, y = parts
+        x, y = float(parts[0]), float(parts[1])
     elif args.at:
         block = find_selector(state, args.at, None)
         x = float(block["x"]) + float(block["w"]) / 2.0
