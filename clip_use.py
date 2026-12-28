@@ -5,6 +5,10 @@ Uses cua-driver only for window screenshots and input, and ClipVault's
 POST /api/ocr (layout mode) for compact text blocks with pixel bounds.
 The goal is token efficiency: no accessibility-tree dumps, no base64 in
 stdout, stable @N aliases cached in the session state file.
+
+Context awareness is a first-class part of the loop: each session records its
+target window, verified chat/anchor, and last action so actions can refuse to
+run after the window drifts or the active chat changes.
 """
 
 from __future__ import annotations
@@ -55,6 +59,121 @@ def save_state(session: str, state: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def update_state(session: str, **fields) -> dict:
+    """Merge fields into the latest state without clobbering a newer observation."""
+    state = load_state(session)
+    state.update(fields)
+    save_state(session, state)
+    return state
+
+
+def norm_text(value: str) -> str:
+    return "".join(ch for ch in (value or "").lower() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+
+def right_pane_blocks(blocks: list[dict], width: float) -> list[dict]:
+    if width and width > 0:
+        return [b for b in blocks if float(b.get("x", 0)) >= width * 0.45]
+    return list(blocks)
+
+
+def chat_visible(blocks: list[dict], width: float, chat: str) -> bool:
+    hint = norm_text(chat)
+    if not hint:
+        return False
+    return any(hint in norm_text(str(b.get("text", ""))) for b in right_pane_blocks(blocks, width))
+
+
+def context_guard(state: dict, chat: str | None = None, require: str | None = None) -> None:
+    """Pure guard against acting in the wrong conversational/visual context."""
+    if chat:
+        width = float(state.get("screenshot_width") or 0)
+        if not chat_visible(state.get("blocks") or [], width, chat):
+            raise RuntimeError(
+                f"context guard: chat {chat!r} is not active in the right pane; refusing to act "
+                "(select the chat or run `clip-use ui` first)"
+            )
+    if require:
+        needle = require.lower()
+        blocks = state.get("blocks") or []
+        if not any(needle in str(b.get("text", "")).lower() for b in blocks):
+            raise RuntimeError(
+                f"context guard: required text {require!r} is not visible in the latest observation; refusing to act"
+            )
+
+
+def verify_window_alive(state: dict) -> None:
+    """Refuse to act if the session's target window disappeared since the observation."""
+    pid, window_id = state.get("pid"), state.get("window_id")
+    if not pid or not window_id:
+        return
+    try:
+        windows = list_windows(None, pid)
+    except Exception as exc:
+        raise RuntimeError(f"context guard: cannot verify target window {window_id} (pid {pid}): {exc}")
+    if not any(w.get("window_id") == window_id for w in windows):
+        raise RuntimeError(
+            f"context guard: target window {window_id} (pid {pid}) is gone or moved; run `clip-use ui` again"
+        )
+
+
+def record_action(session: str, action: str, **fields) -> dict:
+    """Persist the last action + context for the session (never stores typed secrets)."""
+    entry = {"cmd": action, "at": int(time.time())}
+    entry.update({k: v for k, v in fields.items() if v is not None})
+    state = load_state(session)
+    state["last_action"] = entry
+    if fields.get("chat"):
+        state["chat"] = fields["chat"]
+    save_state(session, state)
+    return state
+
+
+def context_summary(state: dict, now: int | None = None) -> dict:
+    now = int(time.time()) if now is None else int(now)
+    updated = state.get("updated_at")
+    age = max(0, now - int(updated)) if updated else None
+    action = state.get("last_action") or None
+    return {
+        "session": state.get("session") or "default",
+        "app": state.get("app_name") or "",
+        "title": (state.get("title") or "").strip(),
+        "pid": state.get("pid"),
+        "window_id": state.get("window_id"),
+        "chat": state.get("chat"),
+        "anchor": state.get("anchor"),
+        "last_action": action,
+        "age_s": age,
+        "blocks": len(state.get("blocks") or []),
+    }
+
+
+def format_context(state: dict, now: int | None = None) -> str:
+    c = context_summary(state, now)
+    parts = [
+        f"session={c['session']}",
+        f"app={c['app'] or '?'}",
+        f"window={c['window_id'] if c['window_id'] is not None else '?'}",
+        f"pid={c['pid'] if c['pid'] is not None else '?'}",
+    ]
+    if c["title"]:
+        parts.append(f"title={c['title'][:40]}")
+    if c["chat"]:
+        parts.append(f"chat={c['chat']}")
+    if c["anchor"]:
+        parts.append(f"anchor={c['anchor'][:40]}")
+    if c["last_action"]:
+        action = c["last_action"]
+        last = f"last={action.get('cmd', '?')}"
+        if action.get("selector"):
+            last += f" {action['selector']}"
+        parts.append(last)
+    if c["age_s"] is not None:
+        parts.append(f"age={c['age_s']}s")
+    parts.append(f"blocks={c['blocks']}")
+    return " ".join(parts)
 
 
 def cua_error(data: dict):
@@ -242,6 +361,10 @@ def format_ui(meta: dict, blocks: list[dict], args) -> str:
     h = meta.get("screenshot_height") or meta.get("height") or "?"
     app = meta.get("app_name") or "?"
     head = f"{app} {meta.get('window_id', '?')} {w}x{h} blocks={len(blocks)}"
+    if meta.get("session"):
+        head += f" session={meta['session']}"
+    if meta.get("chat"):
+        head += f" chat={meta['chat']}"
     if not blocks:
         return head + "\n(no text; widen --min-conf or check ClipVault OCR)"
     full = getattr(args, "full", False)
@@ -290,6 +413,8 @@ def observe(session: str, args, force_target: dict | None = None) -> tuple[dict,
         "updated_at": int(time.time()),
     })
     save_state(session, state)
+    meta["session"] = session
+    meta["chat"] = state.get("chat")
     return meta, blocks
 
 
@@ -354,14 +479,22 @@ def observe_diff(session: str, old_blocks: list[dict], args) -> tuple[dict, list
 
 def cmd_ui(args) -> int:
     meta, blocks = observe(args.session, args)
+    if getattr(args, "chat", None):
+        state = load_state(args.session)
+        context_guard(state, chat=args.chat)
+        update_state(args.session, chat=args.chat)
+        meta["chat"] = args.chat
     print(format_ui(meta, blocks, args))
     return 0
 
 
 def cmd_tap(args) -> int:
     state = load_state(args.session)
+    verify_window_alive(state)
+    context_guard(state, chat=getattr(args, "chat", None), require=getattr(args, "require", None))
     block = find_selector(state, args.selector, args.label)
     click_block(state, block, args, args.session)
+    record_action(args.session, "tap", selector=f"@{block['a']}", target=block["text"][:32], chat=getattr(args, "chat", None))
     if args.no_ui:
         print(f"clicked @{block['a']} {block['text']}"[:TEXT_LIMIT])
         return 0
@@ -390,6 +523,8 @@ def cmd_tap(args) -> int:
 
 def cmd_type(args) -> int:
     state = load_state(args.session)
+    verify_window_alive(state)
+    context_guard(state, chat=getattr(args, "chat", None), require=getattr(args, "require", None))
     if args.at:
         block = find_selector(state, args.at, None)
         click_block(state, block, args, args.session)
@@ -403,6 +538,7 @@ def cmd_type(args) -> int:
         code, data = run_cua("type_text", payload)
         if code == 0 and not cua_error(data):
             print(f"typed {len(args.text)} chars ({mode})")
+            record_action(args.session, "type", chars=len(args.text), at=args.at, chat=getattr(args, "chat", None))
             if args.ui:
                 return cmd_ui(args)
             return 0
@@ -415,6 +551,8 @@ def cmd_type(args) -> int:
 
 def cmd_key(args) -> int:
     state = load_state(args.session)
+    verify_window_alive(state)
+    context_guard(state, chat=getattr(args, "chat", None), require=getattr(args, "require", None))
     modes = ["foreground"] if args.fg else ["background", "foreground"]
     last_error = None
     modifiers = [m for m in (args.modifiers or "").split(",") if m]
@@ -425,6 +563,7 @@ def cmd_key(args) -> int:
         code, data = run_cua("press_key", payload)
         if code == 0 and not cua_error(data):
             print("key sent")
+            record_action(args.session, "key", key=args.key, modifiers=args.modifiers or None, chat=getattr(args, "chat", None))
             if args.ui:
                 return cmd_ui(args)
             return 0
@@ -437,6 +576,8 @@ def cmd_key(args) -> int:
 
 def cmd_scroll(args) -> int:
     state = load_state(args.session)
+    verify_window_alive(state)
+    context_guard(state, chat=getattr(args, "chat", None), require=getattr(args, "require", None))
     x, y = None, None
     if args.point:
         parts = list(args.point) if isinstance(args.point, tuple) else [float(v) for v in args.point.split(",")]
@@ -470,6 +611,7 @@ def cmd_scroll(args) -> int:
         code, data = run_cua("scroll", payload)
         if code == 0 and not cua_error(data):
             print(f"scrolled {args.direction} {args.amount} at {int(x) if x else '?'},{int(y) if y else '?'} ({mode})")
+            record_action(args.session, "scroll", direction=args.direction, amount=args.amount, chat=getattr(args, "chat", None))
             if not args.no_ui:
                 diff_args = argparse.Namespace(session=args.session, image=None, app=None, pid=None, window=None,
                                                min_conf=0.25, query=None, region=None, limit=140, full=False, coords=False, json=False)
@@ -491,30 +633,36 @@ def cmd_scroll_to(args) -> int:
     state = load_state(args.session)
     if not state.get("pid") or not state.get("window_id"):
         raise RuntimeError("no active target; run `clip-use ui --app NAME` first")
+    verify_window_alive(state)
 
     def snap():
         meta, blocks = observe(args.session, args)
         width = float(meta.get("screenshot_width") or meta.get("width") or 0)
-        right = [b for b in blocks if b["x"] >= width * 0.45] if width else blocks
-        return meta, blocks, right
-
-    def norm(value: str) -> str:
-        return "".join(ch for ch in value.lower() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+        return meta, blocks, right_pane_blocks(blocks, width)
 
     meta, blocks, right = snap()
     if args.chat:
-        hint = norm(args.chat)
-        if not any(hint in norm(b["text"]) for b in right):
+        width = float(meta.get("screenshot_width") or meta.get("width") or 0)
+        if not chat_visible(blocks, width, args.chat):
             raise RuntimeError(
                 f"target chat {args.chat!r} is not active in the right pane; select it first (no blind scroll sent)"
             )
-    anchor = norm(args.anchor)
+        update_state(args.session, chat=args.chat)
+    anchor = norm_text(args.anchor)
     if not anchor:
         raise RuntimeError("anchor text is empty")
     for step in range(args.max_steps + 1):
         meta, blocks, right = snap()
-        hit = next((b for b in right if anchor in norm(b["text"])), None)
+        if args.chat:
+            width = float(meta.get("screenshot_width") or meta.get("width") or 0)
+            if not chat_visible(blocks, width, args.chat):
+                raise RuntimeError(
+                    f"context changed: chat {args.chat!r} is no longer active in the right pane after {step} steps; stopped scrolling"
+                )
+        hit = next((b for b in right if anchor in norm_text(b["text"])), None)
         if hit:
+            update_state(args.session, anchor=args.anchor)
+            record_action(args.session, "scroll-to", anchor=args.anchor, chat=args.chat)
             neighbours = [b["text"] for b in right if abs(b["y"] - hit["y"]) <= 40 and b["a"] != hit["a"]]
             print(f'found step={step} @{hit["a"]} y={hit["y"]} "' + hit["text"][:48] + '"')
             for text in neighbours[:3]:
@@ -560,6 +708,23 @@ def cmd_scroll_to(args) -> int:
     return 3
 
 
+def cmd_context(args) -> int:
+    state = load_state(args.session)
+    if getattr(args, "check", False):
+        verify_window_alive(state)
+    if getattr(args, "json", False):
+        summary = context_summary(state)
+        if getattr(args, "check", False):
+            summary["target_alive"] = True
+        print(json.dumps(summary, ensure_ascii=False))
+        return 0
+    line = format_context(state)
+    if getattr(args, "check", False):
+        line += " alive=ok"
+    print(line)
+    return 0
+
+
 def cmd_shot(args) -> int:
     state = load_state(args.session)
     src = state.get("screenshot_path")
@@ -581,6 +746,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--session", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         sp.add_argument("--fg", action="store_true", help="force foreground input delivery")
         sp.add_argument("--json", action="store_true", help="emit JSON")
+        sp.add_argument("--chat", help="context guard: require this chat active in the right pane before acting")
+        sp.add_argument("--require", help="context guard: require this text visible in the latest observation before acting")
 
     ui = sub.add_parser("ui", help="observe window as compact OCR text rows with @N aliases")
     ui.add_argument("--session", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -596,6 +763,7 @@ def build_parser() -> argparse.ArgumentParser:
     ui.add_argument("--limit", type=int, default=140)
     ui.add_argument("--full", action="store_true", help="do not truncate block text")
     ui.add_argument("--coords", action="store_true", help="print x,y,w,h for every block")
+    ui.add_argument("--chat", help="verify and record this chat as the active right-pane context")
     ui.add_argument("--json", action="store_true")
     ui.set_defaults(func=cmd_ui)
 
@@ -645,6 +813,12 @@ def build_parser() -> argparse.ArgumentParser:
     st.add_argument("--session", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     st.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     st.set_defaults(func=cmd_scroll_to)
+
+    ctx = sub.add_parser("context", help="show the session's operation context (window, chat, anchor, last action)")
+    ctx.add_argument("--session", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    ctx.add_argument("--json", action="store_true", help="emit JSON")
+    ctx.add_argument("--check", action="store_true", help="verify the recorded target window is still on screen")
+    ctx.set_defaults(func=cmd_context)
 
     shot = sub.add_parser("shot", help="copy the latest screenshot to a file")
     shot.add_argument("output")
