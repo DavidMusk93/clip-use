@@ -53,6 +53,7 @@ clip-use ui --app Feishu
 | `clip-use type TEXT [--at @N]` | type into the window (optionally click a field first) |
 | `clip-use key KEY --modifiers cmd,shift` | press a key / shortcut |
 | `clip-use scroll down --point 1000,450 --fg` | scroll inside a pane (use `--fg` for WebView/Electron) |
+| `clip-use scroll-to TEXT --chat NAME` | verify the active chat, then scroll until anchor text appears (bounded, no blind scroll) |
 | `clip-use shot out.png` | copy the latest screenshot to a path |
 | `clip-use ui --image shot.png` | OCR an existing image without capturing |
 

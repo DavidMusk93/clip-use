@@ -159,6 +159,7 @@ def capture_window(state: dict, args, target: dict) -> dict:
         "include_screenshot": True,
         "screenshot_format": "png",
         "screenshot_out_file": str(shot_path),
+        "max_image_dimension": 0,
         "session": f"clip-use-{session}",
     }
     code, data = run_cua("get_window_state", payload)
@@ -485,6 +486,80 @@ def cmd_scroll(args) -> int:
     raise RuntimeError(str(last_error))
 
 
+def cmd_scroll_to(args) -> int:
+    """Context-aware scroll: verify chat anchor, then search for a text anchor."""
+    state = load_state(args.session)
+    if not state.get("pid") or not state.get("window_id"):
+        raise RuntimeError("no active target; run `clip-use ui --app NAME` first")
+
+    def snap():
+        meta, blocks = observe(args.session, args)
+        width = float(meta.get("screenshot_width") or meta.get("width") or 0)
+        right = [b for b in blocks if b["x"] >= width * 0.45] if width else blocks
+        return meta, blocks, right
+
+    def norm(value: str) -> str:
+        return "".join(ch for ch in value.lower() if ch.isalnum() or "\u4e00" <= ch <= "\u9fff")
+
+    meta, blocks, right = snap()
+    if args.chat:
+        hint = norm(args.chat)
+        if not any(hint in norm(b["text"]) for b in right):
+            raise RuntimeError(
+                f"target chat {args.chat!r} is not active in the right pane; select it first (no blind scroll sent)"
+            )
+    anchor = norm(args.anchor)
+    if not anchor:
+        raise RuntimeError("anchor text is empty")
+    for step in range(args.max_steps + 1):
+        meta, blocks, right = snap()
+        hit = next((b for b in right if anchor in norm(b["text"])), None)
+        if hit:
+            neighbours = [b["text"] for b in right if abs(b["y"] - hit["y"]) <= 40 and b["a"] != hit["a"]]
+            print(f"found step={step} @{hit['a']} y={hit['y']} "{hit['text'][:48]}"")
+            for text in neighbours[:3]:
+                print("  near: " + text[:48])
+            return 0
+        if step == args.max_steps:
+            break
+        width = float(meta.get("screenshot_width") or 0)
+        height = float(meta.get("screenshot_height") or 0)
+        payload = {
+            "pid": state.get("pid"),
+            "window_id": state.get("window_id"),
+            "direction": args.direction,
+            "amount": args.amount,
+            "by": "line",
+            "x": args.point[0] if args.point else width * 0.70,
+            "y": args.point[1] if args.point else height * 0.55,
+            "delivery_mode": "foreground" if args.fg else "background",
+            "session": f"clip-use-{args.session}",
+        }
+        code, data = run_cua("scroll", payload)
+        if code != 0 or cua_error(data):
+            raise RuntimeError(str(cua_error(data) or data))
+        before = [b["text"] for b in right]
+        time.sleep(args.wait)
+        meta2, blocks2, right2 = snap()
+        if [b["text"] for b in right2] == before:
+            # one retry with foreground if background wheel did not land
+            if not args.fg:
+                payload["delivery_mode"] = "foreground"
+                code, data = run_cua("scroll", payload)
+                if code != 0 or cua_error(data):
+                    raise RuntimeError(str(cua_error(data) or data))
+                time.sleep(args.wait)
+                meta2, blocks2, right2 = snap()
+                if [b["text"] for b in right2] == before:
+                    print(f"reached edge after {step} steps; anchor not found")
+                    return 3
+            else:
+                print(f"reached edge after {step} steps; anchor not found")
+                return 3
+    print(f"anchor not found within {args.max_steps} steps")
+    return 3
+
+
 def cmd_shot(args) -> int:
     state = load_state(args.session)
     src = state.get("screenshot_path")
@@ -558,6 +633,19 @@ def build_parser() -> argparse.ArgumentParser:
     scroll.add_argument("--no-ui", action="store_true")
     scroll.set_defaults(func=cmd_scroll)
 
+    st = sub.add_parser("scroll-to", help="scroll until anchor text appears; verify chat first")
+    st.add_argument("anchor")
+    st.add_argument("--chat", help="require this chat name in the right pane before scrolling")
+    st.add_argument("--direction", choices=["up", "down"], default="down")
+    st.add_argument("--amount", type=int, default=4)
+    st.add_argument("--max-steps", type=int, default=25)
+    st.add_argument("--point", help="scroll point x,y in screenshot pixels")
+    st.add_argument("--wait", type=float, default=0.4)
+    st.add_argument("--fg", action="store_true")
+    st.add_argument("--session", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    st.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    st.set_defaults(func=cmd_scroll_to)
+
     shot = sub.add_parser("shot", help="copy the latest screenshot to a file")
     shot.add_argument("output")
     shot.add_argument("--session", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -570,6 +658,15 @@ def main() -> int:
     args = parser.parse_args()
     if getattr(args, "session", None) is None:
         args.session = "default"
+    if getattr(args, "point", None) and isinstance(args.point, str):
+        try:
+            parts = [float(x) for x in args.point.split(",")]
+            if len(parts) != 2:
+                raise ValueError
+            args.point = tuple(parts)
+        except ValueError:
+            eprint("error: --point must be x,y")
+            return 2
     if getattr(args, "region", None):
         try:
             parts = [float(x) for x in args.region.split(",")]
